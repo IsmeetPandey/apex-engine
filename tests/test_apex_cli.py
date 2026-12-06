@@ -75,6 +75,27 @@ class TestApexCLI(unittest.TestCase):
         self.assertIn("ApexEngine Architecture HUD", html)
         self.assertIn("#0d1117", html)
 
+    def test_apex_map_command(self):
+        sample_py = os.path.join(self.test_dir, "demo.py")
+        with open(sample_py, "w", encoding="utf-8") as f:
+            f.write("def greet(name: str) -> str:\n    return f'hi {name}'\n")
+        res = subprocess.run(
+            ["python", self.cli_path, "map", "--file", sample_py],
+            capture_output=True,
+            text=True
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("def greet(name)", res.stdout)
+
+    def test_apex_desktop_help_command(self):
+        res = subprocess.run(
+            ["python", self.cli_path, "desktop", "--help"],
+            capture_output=True,
+            text=True
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("ApexEngine Desktop Bridge", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -280,6 +280,24 @@ apex diagram --dir . --out docs/architecture.html
 apex diagram --dir . --open
 ```
 
+#### 11. AST Skeleton Map (`apex map` — Skeleton -> Drill Token Saver)
+Inspects codebase file skeletons (signatures + line numbers) before calling `read_file`, cutting Gate 1 read tokens by ~85–90%:
+```bash
+# Map repository or file skeleton first:
+apex map --dir .
+apex map --file src/service.py
+
+# Drill into one target symbol only:
+apex map --file src/service.py --symbol AuthService.verify_token
+```
+
+#### 12. Native Desktop UI Bridge (`apex desktop` + `desktop-use` Skill)
+Optional Gate 4 observer for native Windows/Desktop/Electron apps powered by `vercel-labs/agent-desktop` accessibility trees (zero screenshot tokens). Load the `desktop-use` skill only when operating desktop GUIs:
+```bash
+apex desktop status
+apex desktop snapshot --app "notepad.exe" --skeleton -i
+```
+
 ---
 
 ### Zero-Dependency Markdown Fallback

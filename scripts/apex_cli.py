@@ -26,12 +26,20 @@ import blast_analyzer
 import invariant_store
 import ste_engine
 import diagram_generator
+import ast_map
+import desktop_bridge
 
 
 def main(argv=None) -> int:
     """Master CLI Entrypoint."""
     if argv is None:
         argv = sys.argv[1:]
+
+    # Direct pass-through for subcommands with rich sub-CLIs
+    if argv and argv[0] == "map":
+        return ast_map.main(argv[1:])
+    if argv and argv[0] == "desktop":
+        return desktop_bridge.main(argv[1:])
 
     parser = argparse.ArgumentParser(
         prog="apex",
@@ -154,6 +162,12 @@ def main(argv=None) -> int:
     diag_parser.add_argument("--open", action="store_true", help="Automatically open generated HTML in browser")
     diag_parser.add_argument("--json", action="store_true", help="Output structural model as JSON")
 
+    # 18. map: AST Skeleton -> Drill Codebase Mapper
+    subparsers.add_parser("map", help="AST Skeleton -> Drill codebase mapper (saves 85-90%% read tokens)")
+
+    # 19. desktop: Native Desktop Screen & UI Bridge (vercel-labs/agent-desktop)
+    subparsers.add_parser("desktop", help="Inspect and verify native desktop apps via accessibility trees")
+
     args = parser.parse_args(argv)
 
     if args.subcommand == "vibe":
@@ -257,6 +271,12 @@ def main(argv=None) -> int:
         if args.json:
             sub_argv.append("--json")
         return diagram_generator.main(sub_argv)
+
+    elif args.subcommand == "map":
+        return ast_map.main(args.rest)
+
+    elif args.subcommand == "desktop":
+        return desktop_bridge.main(args.rest)
 
     return 0
 
