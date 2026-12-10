@@ -78,122 +78,143 @@ JS_TS_EXTENSIONS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 
 def get_npm_declared_dependencies(target_dir: str) -> Set[str]:
     """Parses package.json for dependencies and devDependencies."""
-    declared = set()
+    declared: Set[str] = set()
     pkg_file = os.path.join(target_dir, "package.json")
-    if os.path.isfile(pkg_file):
-        try:
-            import json
-            with open(pkg_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                for section in ("dependencies", "devDependencies", "peerDependencies"):
-                    if section in data and isinstance(data[section], dict):
-                        declared.update(data[section].keys())
-        except Exception:
-            return declared
+    if not os.path.isfile(pkg_file):
+        return declared
+    try:
+        import json
+        with open(pkg_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for section in ("dependencies", "devDependencies", "peerDependencies"):
+            sec_data = data.get(section)
+            if isinstance(sec_data, dict):
+                declared.update(sec_data.keys())
+    except Exception:
+        return declared
     return declared
+
+
+def _extract_js_pkg_from_line(line: str, import_regex: "re.Pattern[str]") -> str:
+    """Extracts normalized top-level NPM package name from a single JS/TS line."""
+    stripped = line.strip()
+    if stripped.startswith(("//", "/*", "*")):
+        return ""
+    match = import_regex.search(line)
+    if not match:
+        return ""
+    pkg = match.group(1).strip()
+    if pkg.startswith((".", "/", "@/", "~/")):
+        return ""
+    if pkg.startswith("@"):
+        parts = pkg.split("/")
+        top_pkg = "/".join(parts[:2]) if len(parts) >= 2 else pkg
+    else:
+        top_pkg = pkg.split("/")[0]
+    return top_pkg[5:] if top_pkg.startswith("node:") else top_pkg
 
 
 def extract_js_ts_imports(file_path: str) -> List[Tuple[str, int]]:
     """Extracts non-relative imported package names from JS/TS files."""
-    imports = []
+    imports: List[Tuple[str, int]] = []
     import_regex = re.compile(r"""(?:import\s+(?:[\w*\s{},]*\s+from\s+)?|require\s*\(\s*)["']([^"']+)["']""")
     try:
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             for lineno, line in enumerate(f, 1):
-                # Ignore pure comment lines
-                stripped = line.strip()
-                if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
-                    continue
-                match = import_regex.search(line)
-                if match:
-                    pkg = match.group(1).strip()
-                    # Skip relative path imports or path aliases (@/, ~/)
-                    if pkg.startswith(".") or pkg.startswith("/") or pkg.startswith("@/") or pkg.startswith("~/"):
-                        continue
-                    # Extract top-level package or scoped package (@org/pkg)
-                    if pkg.startswith("@"):
-                        parts = pkg.split("/")
-                        top_pkg = "/".join(parts[:2]) if len(parts) >= 2 else pkg
-                    else:
-                        top_pkg = pkg.split("/")[0]
-                    # Strip 'node:' prefix if present
-                    if top_pkg.startswith("node:"):
-                        top_pkg = top_pkg[5:]
+                top_pkg = _extract_js_pkg_from_line(line, import_regex)
+                if top_pkg:
                     imports.append((top_pkg, lineno))
     except Exception:
         return []
     return imports
 
 
-def get_declared_dependencies(target_dir: str) -> Set[str]:
-    """Parses requirements.txt or pyproject.toml if present."""
-    declared = set()
+def _normalize_dep_name(spec: str) -> str:
+    """Normalizes a Python requirement specifier to its package name."""
+    return re.split(r"[><=~;\[]", spec)[0].strip().replace("-", "_").lower()
 
-    # 1. Parse requirements.txt
-    req_file = os.path.join(target_dir, "requirements.txt")
-    if os.path.isfile(req_file):
-        try:
-            with open(req_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        pkg = re.split(r"[><=~;\[]", line)[0].strip().replace("-", "_").lower()
-                        if pkg:
-                            declared.add(pkg)
-        except (OSError, UnicodeDecodeError):
-            return declared
 
-    # 2. Parse pyproject.toml
-    pyproject_file = os.path.join(target_dir, "pyproject.toml")
-    if os.path.isfile(pyproject_file):
-        try:
-            with open(pyproject_file, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-
-            parsed = False
-            try:
-                import tomllib  # Python 3.11+ stdlib
-                data = tomllib.loads(content)
-                parsed = True
-                # Standard PEP 621 [project.dependencies]
-                for dep in data.get("project", {}).get("dependencies", []):
-                    pkg = re.split(r"[><=~;\[]", dep)[0].strip().replace("-", "_").lower()
+def _parse_requirements_txt(req_file: str) -> Set[str]:
+    """Parses package names from a requirements.txt file."""
+    declared: Set[str] = set()
+    if not os.path.isfile(req_file):
+        return declared
+    try:
+        with open(req_file, "r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#"):
+                    pkg = _normalize_dep_name(stripped)
                     if pkg:
                         declared.add(pkg)
-                # [project.optional-dependencies]
-                for group in data.get("project", {}).get("optional-dependencies", {}).values():
-                    for dep in group:
-                        pkg = re.split(r"[><=~;\[]", dep)[0].strip().replace("-", "_").lower()
-                        if pkg:
-                            declared.add(pkg)
-                # Poetry [tool.poetry.dependencies]
-                for dep in data.get("tool", {}).get("poetry", {}).get("dependencies", {}).keys():
-                    if dep.lower() != "python":
-                        declared.add(dep.replace("-", "_").lower())
-            except Exception:
-                parsed = False
+    except (OSError, UnicodeDecodeError):
+        return declared
+    return declared
 
-            if not parsed:
-                # Regex fallback for Python < 3.11
-                # Matches strings in dependencies = [ "package>=1.0", ... ]
-                dep_block = re.search(r"dependencies\s*=\s*\[(.*?)\]", content, re.DOTALL)
-                if dep_block:
-                    for item in re.findall(r'["\']([^"\']+)["\']', dep_block.group(1)):
-                        pkg = re.split(r"[><=~;\[]", item)[0].strip().replace("-", "_").lower()
-                        if pkg:
-                            declared.add(pkg)
-                # Matches poetry keys: package = "^1.0"
-                poetry_block = re.search(r"\[tool\.poetry\.dependencies\](.*?)(?=\n\[|\Z)", content, re.DOTALL)
-                if poetry_block:
-                    for line in poetry_block.group(1).splitlines():
-                        line = line.strip()
-                        if line and not line.startswith("#") and "=" in line:
-                            key = line.split("=")[0].strip().strip('"\'')
-                            if key.lower() != "python":
-                                declared.add(key.replace("-", "_").lower())
-        except (OSError, UnicodeDecodeError):
-            return declared
 
+def _parse_pyproject_tomllib(content: str) -> Set[str]:
+    """Parses dependencies from pyproject.toml using stdlib tomllib (Python 3.11+)."""
+    import tomllib
+    data = tomllib.loads(content)
+    declared: Set[str] = set()
+    project = data.get("project", {})
+    for dep in project.get("dependencies", []):
+        pkg = _normalize_dep_name(dep)
+        if pkg:
+            declared.add(pkg)
+    for group in project.get("optional-dependencies", {}).values():
+        for dep in group:
+            pkg = _normalize_dep_name(dep)
+            if pkg:
+                declared.add(pkg)
+    for dep in data.get("tool", {}).get("poetry", {}).get("dependencies", {}).keys():
+        if dep.lower() != "python":
+            declared.add(dep.replace("-", "_").lower())
+    return declared
+
+
+def _extract_poetry_key(line: str) -> str:
+    """Extracts package name from a [tool.poetry.dependencies] line."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        return ""
+    key = stripped.split("=")[0].strip().strip('"\'')
+    return key.replace("-", "_").lower() if key.lower() != "python" else ""
+
+
+def _parse_pyproject_regex(content: str) -> Set[str]:
+    """Regex fallback parser for pyproject.toml on Python < 3.11."""
+    declared: Set[str] = set()
+    dep_block = re.search(r"dependencies\s*=\s*\[(.*?)\]", content, re.DOTALL)
+    if dep_block:
+        for item in re.findall(r'["\']([^"\']+)["\']', dep_block.group(1)):
+            pkg = _normalize_dep_name(item)
+            if pkg:
+                declared.add(pkg)
+    poetry_block = re.search(r"\[tool\.poetry\.dependencies\](.*?)(?=\n\[|\Z)", content, re.DOTALL)
+    if poetry_block:
+        for line in poetry_block.group(1).splitlines():
+            pkg = _extract_poetry_key(line)
+            if pkg:
+                declared.add(pkg)
+    return declared
+
+
+def get_declared_dependencies(target_dir: str) -> Set[str]:
+    """Parses requirements.txt or pyproject.toml if present."""
+    declared = _parse_requirements_txt(os.path.join(target_dir, "requirements.txt"))
+    pyproject_file = os.path.join(target_dir, "pyproject.toml")
+    if not os.path.isfile(pyproject_file):
+        return declared
+    try:
+        with open(pyproject_file, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        try:
+            declared.update(_parse_pyproject_tomllib(content))
+        except Exception:
+            declared.update(_parse_pyproject_regex(content))
+    except (OSError, UnicodeDecodeError):
+        return declared
     return declared
 
 
@@ -218,38 +239,87 @@ def extract_imports_from_file(file_path: str) -> List[Tuple[str, int]]:
     return imports
 
 
+def _is_local_py_module(mod_name: str, target_dir: str, file_dir: str) -> bool:
+    """Checks in O(1) stat calls whether mod_name resolves to a local module or package."""
+    for base in (target_dir, file_dir, os.path.join(target_dir, "src"), os.path.join(target_dir, "scripts")):
+        if os.path.isfile(os.path.join(base, f"{mod_name}.py")) or os.path.isdir(os.path.join(base, mod_name)):
+            return True
+    return False
+
+
+def _is_js_ts_ext(ext: str) -> bool:
+    return ext in JS_TS_EXTENSIONS
+
+
+def _check_py_file(
+    full_path: str,
+    rel_path: str,
+    target_dir: str,
+    valid_py_names: Set[str],
+    check_local_stat: bool,
+) -> List[str]:
+    """Checks a single Python file for unresolvable imports."""
+    violations: List[str] = []
+    file_dir = os.path.dirname(full_path)
+    for mod_name, lineno in extract_imports_from_file(full_path):
+        if mod_name.lower() not in valid_py_names and mod_name not in valid_py_names:
+            if check_local_stat and _is_local_py_module(mod_name, target_dir, file_dir):
+                continue
+            violations.append(f"{rel_path}:{lineno} - Unresolvable/hallucinated Python import: '{mod_name}'")
+    return violations
+
+
+def _check_js_file(full_path: str, rel_path: str, valid_npm_names: Set[str]) -> List[str]:
+    """Checks a single JS/TS file for unresolvable NPM imports."""
+    violations: List[str] = []
+    for pkg_name, lineno in extract_js_ts_imports(full_path):
+        if pkg_name not in valid_npm_names:
+            violations.append(
+                f"{rel_path}:{lineno} - Unresolvable/hallucinated NPM import: '{pkg_name}' (missing from package.json)"
+            )
+    return violations
+
+
+def check_file(
+    file_path: str,
+    target_dir: str,
+    allowed_extra: Set[str] = None,
+    _context: Dict[str, Set[str]] = None,
+) -> List[str]:
+    """Fast single-file import verification (< 20ms, no full-repo walk)."""
+    full_path = file_path if os.path.isabs(file_path) else os.path.join(target_dir, file_path)
+    ext = os.path.splitext(full_path)[1].lower()
+    if (ext != ".py" and not _is_js_ts_ext(ext)) or not os.path.isfile(full_path):
+        return []
+
+    extra = allowed_extra or set()
+    rel_path = os.path.relpath(full_path, target_dir)
+
+    if ext == ".py":
+        if _context is not None:
+            return _check_py_file(full_path, rel_path, target_dir, _context["py"], False)
+        valid_py = get_stdlib_modules().union(get_declared_dependencies(target_dir)).union(extra)
+        return _check_py_file(full_path, rel_path, target_dir, valid_py, True)
+
+    if _context is not None:
+        return _check_js_file(full_path, rel_path, _context["npm"])
+    valid_npm = NODE_BUILTINS.union(get_npm_declared_dependencies(target_dir)).union(extra)
+    return _check_js_file(full_path, rel_path, valid_npm)
+
+
 def check_directory(target_dir: str, allowed_extra: Set[str] = None) -> List[str]:
     """Scans target_dir and returns list of violation strings for Python and JS/TS."""
-    if allowed_extra is None:
-        allowed_extra = set()
+    extra = allowed_extra or set()
+    valid_py_names = get_stdlib_modules().union(get_local_modules(target_dir)).union(get_declared_dependencies(target_dir)).union(extra)
+    valid_npm_names = NODE_BUILTINS.union(get_npm_declared_dependencies(target_dir)).union(extra)
+    ctx = {"py": valid_py_names, "npm": valid_npm_names}
 
-    stdlib = get_stdlib_modules()
-    local = get_local_modules(target_dir)
-    declared = get_declared_dependencies(target_dir)
-    valid_py_names = stdlib.union(local).union(declared).union(allowed_extra)
-
-    # Node / NPM ecosystem
-    npm_declared = get_npm_declared_dependencies(target_dir)
-    valid_npm_names = NODE_BUILTINS.union(npm_declared).union(allowed_extra)
-
-    violations = []
+    ignored = {"venv", "env", "node_modules", "__pycache__", "dist", "build"}
+    violations: List[str] = []
     for root, dirs, files in os.walk(target_dir):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in {"venv", "env", "node_modules", "__pycache__", "dist", "build"}]
-        for f in files:
-            ext = os.path.splitext(f)[1].lower()
-            full_path = os.path.join(root, f)
-            rel_path = os.path.relpath(full_path, target_dir)
-
-            if ext == ".py":
-                for mod_name, lineno in extract_imports_from_file(full_path):
-                    if mod_name.lower() not in valid_py_names and mod_name not in valid_py_names:
-                        violations.append(f"{rel_path}:{lineno} - Unresolvable/hallucinated Python import: '{mod_name}'")
-
-            elif ext in JS_TS_EXTENSIONS:
-                for pkg_name, lineno in extract_js_ts_imports(full_path):
-                    if pkg_name not in valid_npm_names:
-                        violations.append(f"{rel_path}:{lineno} - Unresolvable/hallucinated NPM import: '{pkg_name}' (missing from package.json)")
-
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ignored]
+        for fname in files:
+            violations.extend(check_file(os.path.join(root, fname), target_dir, allowed_extra=extra, _context=ctx))
     return violations
 
 

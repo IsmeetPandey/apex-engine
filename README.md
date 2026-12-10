@@ -1,6 +1,6 @@
 # ApexEngine: Flagship Code Quality & Infinite Context for Compact AI Models
 
-[![Test Suite](https://img.shields.io/badge/tests-110%2F110%20passing-brightgreen.svg)]()
+[![Test Suite](https://img.shields.io/badge/tests-125%2F125%20passing-brightgreen.svg)]()
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue.svg)]()
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)]()
 [![Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-orange.svg)]()
@@ -24,8 +24,9 @@ You simply install this skill folder into your agent (`~/.gemini/config/skills/a
 4. **Zero-Token Standalone HTML Architecture HUD (`apex diagram`)**: Generates self-contained dark-mode SVG/HTML architecture visualizers directly to disk (`docs/architecture.html`), ensuring rich visualization with 0 tokens loaded into active LLM context memory.
 5. **AST Skeleton -> Drill Mapper (`apex map`)**: Extracts compact symbol skeletons and exact line blocks inspired by `agent-desktop`'s progressive disclosure, reducing code-reading tokens by ~85–90%.
 6. **Zero-Screenshot Desktop UI Bridge (`apex desktop`)**: Optional bridge to [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop) using OS accessibility trees instead of heavy screenshots for native desktop GUI verification.
-7. **AST-Verified Dependency Guard**: Catches hallucinated packages before execution — checking Python against stdlib & requirements, TypeScript/JS against `package.json` & Node built-ins, and Go/Rust against module declarations.
-8. **Zero Dependencies**: 100% pure Python standard library. No `pip install`, no C++ build tools, no API keys, and no vendor lock-in. Works instantly across Antigravity, Claude Code, Codex, and Cursor on Windows, macOS, and Linux.
+7. **Native Antigravity Plugin & Lifecycle Hooks (`plugins/apex-engine/`)**: Automatically enforces `SessionStart`, `PreInvocation` compaction recovery, `PostToolUse` incremental Gate 3 checks + `.context/` auto-sync, and `Stop` Gate 4 freshness verification — zero AI willpower required.
+8. **AST-Verified Dependency Guard**: Catches hallucinated packages before execution — checking Python against stdlib & requirements, TypeScript/JS against `package.json` & Node built-ins, and Go/Rust against module declarations.
+9. **Zero Dependencies**: 100% pure Python standard library. No `pip install`, no C++ build tools, no API keys, and no vendor lock-in. Works instantly across Antigravity, Claude Code, Codex, and Cursor on Windows, macOS, and Linux.
 
 ---
 

@@ -116,6 +116,53 @@ def _missing_binary_envelope() -> Dict[str, Any]:
     }
 
 
+def _normalize_envelope(parsed: Dict[str, Any], rc_ok: bool, stderr_text: str) -> Dict[str, Any]:
+    """Enforces discriminated union contract on parsed JSON envelopes."""
+    is_ok = bool(parsed["ok"]) if "ok" in parsed else rc_ok
+    out = dict(parsed)
+    if is_ok:
+        out["ok"] = True
+        out.pop("error", None)
+        if "data" not in out:
+            out["data"] = {}
+        return out
+
+    out["ok"] = False
+    out.pop("data", None)
+    err = out.get("error")
+    if isinstance(err, dict):
+        out["error"] = {
+            "code": str(err.get("code", "COMMAND_FAILED")),
+            "message": str(err.get("message", stderr_text or "Command failed")),
+        }
+    else:
+        msg = str(err) if err else (stderr_text or "Command failed")
+        out["error"] = {"code": "COMMAND_FAILED", "message": msg}
+    return out
+
+
+def _desktop_result(rc_ok: bool, data: Any, err_code: str, err_msg: str) -> Dict[str, Any]:
+    if rc_ok:
+        return {"ok": True, "data": data}
+    return {"ok": False, "error": {"code": err_code, "message": err_msg}}
+
+
+def _parse_desktop_output(proc: subprocess.CompletedProcess) -> Dict[str, Any]:
+    """Parses CompletedProcess stdout/stderr into discriminated union envelope."""
+    rc_ok = proc.returncode == 0
+    stderr_text = (proc.stderr or "").strip()
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        return _desktop_result(rc_ok, {}, "EMPTY_OUTPUT", stderr_text or "No output returned")
+    try:
+        parsed = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return _desktop_result(rc_ok, {"raw": raw_out}, "COMMAND_FAILED", stderr_text or raw_out)
+    if isinstance(parsed, dict):
+        return _normalize_envelope(parsed, rc_ok, stderr_text)
+    return _desktop_result(rc_ok, {"result": parsed}, "COMMAND_FAILED", raw_out)
+
+
 def run_desktop_command(cli_args: List[str], timeout_sec: int = 20) -> Dict[str, Any]:
     """Executes agent-desktop safely with shell=False and parses its JSON envelope."""
     resolved_bin = _resolve_binary()
@@ -128,23 +175,15 @@ def run_desktop_command(cli_args: List[str], timeout_sec: int = 20) -> Dict[str,
             full_cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             shell=False,
             timeout=timeout_sec,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": {"code": "EXEC_ERROR", "message": str(exc)}}
 
-    raw_out = (proc.stdout or "").strip()
-    if not raw_out:
-        return {
-            "ok": proc.returncode == 0,
-            "error": {"code": "EMPTY_OUTPUT", "message": (proc.stderr or "").strip() or "No output returned"},
-        }
-
-    try:
-        return json.loads(raw_out)
-    except json.JSONDecodeError:
-        return {"ok": proc.returncode == 0, "data": {"raw": raw_out}}
+    return _parse_desktop_output(proc)
 
 
 def _handle_snapshot(args: argparse.Namespace) -> int:

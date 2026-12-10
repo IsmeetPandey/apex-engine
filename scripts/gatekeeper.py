@@ -14,14 +14,20 @@ import sys
 import re
 import ast
 import json
+import shlex
 import argparse
 import subprocess
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Set, Optional
 
+try:
+    from hook_runtime import run_hidden
+except ImportError:
+    from scripts.hook_runtime import run_hidden
+
 FORBIDDEN_PATTERNS = [
-    (re.compile(r"(?i)\bTODO\b"), "TODO placeholder found"),
-    (re.compile(r"(?i)\bFIXME\b"), "FIXME placeholder found"),
+    (re.compile(r"(?:(?:#|//|/\*|\*)\s*(?i:TODO)\b|\bTODO\s*:)"), "TODO placeholder found"),
+    (re.compile(r"(?:(?:#|//|/\*|\*)\s*(?i:FIXME)\b|\bFIXME\s*:)"), "FIXME placeholder found"),
     (re.compile(r"^\s*pass\b(?:\s*#.*)?$", re.MULTILINE), "Bare 'pass' statement found"),
     (re.compile(r"^\s*\.\.\.\s*(?:#.*)?$", re.MULTILINE), "Bare '...' ellipsis placeholder found"),
     (re.compile(r"(?i)left as an exercise"), "'Left as an exercise' placeholder found"),
@@ -35,13 +41,22 @@ FORBIDDEN_PATTERNS = [
     (re.compile(r"except(?:\s+[\w\.]+)?\s*:\s*(?:pass|\.\.\.)", re.MULTILINE), "Python silent exception suppression (except: pass) found"),
 ]
 
+_STUB_PATTERN_DESCS = frozenset({"Bare 'pass' statement found", "Bare '...' ellipsis placeholder found"})
+
 SECRET_PATTERNS = [
     (re.compile(r"(?i)\b(AKIA[0-9A-Z]{16})\b"), "SEC007", "Hardcoded AWS Access Key ID detected"),
     (re.compile(r"-----BEGIN (?:RSA|EC|DSA|OPENSSH) PRIVATE KEY-----"), "SEC008", "Hardcoded Private Key detected"),
 ]
 
 CODE_EXTENSIONS = {".py", ".ts", ".js", ".jsx", ".tsx", ".go", ".rs", ".java", ".cpp", ".c", ".cs"}
+IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".context", "dist", "build"}
 TEST_PATTERNS = [re.compile(r"(?i)(test_|_test|\.test\.|\.spec\.|tests/|test/|__tests__/)")]
+
+APEX_TOOL_SCRIPTS = {
+    "gatekeeper.py", "dep_guard.py", "self_heal.py", "blast_analyzer.py",
+    "apex_cli.py", "condense.py", "studio.py", "vibe_synthesizer.py",
+    "invariant_store.py", "hook_runtime.py",
+}
 
 
 class SecuritySASTVisitor(ast.NodeVisitor):
@@ -54,40 +69,44 @@ class SecuritySASTVisitor(ast.NodeVisitor):
     def _resolve_call_name(self, node: ast.AST) -> str:
         if isinstance(node, ast.Name):
             return node.id
-        elif isinstance(node, ast.Attribute):
+        if isinstance(node, ast.Attribute):
             val = self._resolve_call_name(node.value)
             return f"{val}.{node.attr}" if val else node.attr
         return ""
 
-    def visit_Call(self, node: ast.Call):
-        func_name = self._resolve_call_name(node.func)
-
-        # 1. Shell Injection: os.system / os.popen or subprocess(..., shell=True) with dynamic args
+    def _check_shell_call(self, node: ast.Call, func_name: str) -> None:
         if func_name in {"os.system", "os.popen"}:
             self.violations.append((node.lineno, "SEC001", f"Insecure direct shell execution via '{func_name}'"))
-        elif func_name.startswith("subprocess."):
-            for kw in node.keywords:
-                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    if node.args and not isinstance(node.args[0], ast.Constant):
-                        self.violations.append((node.lineno, "SEC002", "Command injection hazard: shell=True with dynamic arguments"))
+            return
+        if not func_name.startswith("subprocess.") or not node.args or isinstance(node.args[0], ast.Constant):
+            return
+        for kw in node.keywords:
+            if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                self.violations.append((node.lineno, "SEC002", "Command injection hazard: shell=True with dynamic arguments"))
 
-        # 2. Unsafe Deserialization
-        elif func_name in {"pickle.loads", "pickle.load", "_pickle.loads", "marshal.loads"}:
+    def _check_deser_and_exec(self, node: ast.Call, func_name: str) -> None:
+        if func_name in {"pickle.loads", "pickle.load", "_pickle.loads", "marshal.loads"}:
             self.violations.append((node.lineno, "SEC003", f"Unsafe deserialization hazard: '{func_name}'"))
         elif func_name == "yaml.load":
-            has_safe = any(kw.arg == "Loader" and "Safe" in getattr(kw.value, "id", getattr(kw.value, "attr", "")) for kw in node.keywords)
+            has_safe = any(
+                kw.arg == "Loader" and "Safe" in getattr(kw.value, "id", getattr(kw.value, "attr", ""))
+                for kw in node.keywords
+            )
             if not has_safe:
                 self.violations.append((node.lineno, "SEC004", "Unsafe YAML deserialization: yaml.load without SafeLoader"))
-
-        # 3. Dynamic Arbitrary Code Execution
         elif func_name in {"eval", "exec"}:
             self.violations.append((node.lineno, "SEC005", f"Arbitrary code execution hazard: '{func_name}'"))
 
-        # 4. SQL Injection via unparameterized f-strings
-        elif func_name.endswith(".execute") or func_name.endswith(".raw"):
-            if node.args and isinstance(node.args[0], ast.JoinedStr):
+    def _check_sql_call(self, node: ast.Call, func_name: str) -> None:
+        if (func_name.endswith(".execute") or func_name.endswith(".raw")) and node.args:
+            if isinstance(node.args[0], ast.JoinedStr):
                 self.violations.append((node.lineno, "SEC006", "SQL injection hazard: unparameterized f-string in SQL query"))
 
+    def visit_Call(self, node: ast.Call):
+        func_name = self._resolve_call_name(node.func)
+        self._check_shell_call(node, func_name)
+        self._check_deser_and_exec(node, func_name)
+        self._check_sql_call(node, func_name)
         self.generic_visit(node)
 
 
@@ -109,18 +128,15 @@ class ComplexityVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def _check_function_metrics(self, node):
-        # 1. Monolithic function check (lines of code)
         total_lines = getattr(node, "end_lineno", node.lineno) - node.lineno
         if total_lines > 60:
             self.violations.append((node.lineno, "CMP001", f"Monolithic function '{node.name}' has {total_lines} lines (max 60)"))
 
-        # 2. Max parameters check
         param_count = len(node.args.args)
         if param_count > 5:
             self.violations.append((node.lineno, "CMP002", f"Parameter bloat: '{node.name}' has {param_count} parameters (max 5)"))
 
-        # 3. Cyclomatic complexity calculation
-        cc = 1  # Base complexity
+        cc = 1
         for sub in ast.walk(node):
             if isinstance(sub, (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.With, ast.Assert)):
                 cc += 1
@@ -148,7 +164,6 @@ class ComplexityVisitor(ast.NodeVisitor):
         self._loop_depth -= 1
 
     def visit_Compare(self, node: ast.Compare):
-        # Anti-O(N^2) trap: linear containment ('x in seq') inside loops over non-set/dict literals
         if self._loop_depth > 0:
             for op, comparator in zip(node.ops, node.comparators):
                 if isinstance(op, ast.In) and isinstance(comparator, (ast.Name, ast.Attribute, ast.Call)):
@@ -158,180 +173,302 @@ class ComplexityVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def get_modified_files(target_dir: str) -> List[str]:
-    """Retrieves all staged, unstaged, and untracked code files via git status."""
-    files = set()
+def _is_code_ext(path_str: str) -> bool:
+    return os.path.splitext(path_str)[1].lower() in CODE_EXTENSIONS
+
+
+def _is_test_path(rel_path: str) -> bool:
+    return any(p.search(rel_path) for p in TEST_PATTERNS)
+
+
+def _normalize_rel_path(path_str: str, target_dir: str) -> str:
+    cleaned = path_str.strip().strip('"')
+    if os.path.isabs(cleaned):
+        cleaned = os.path.relpath(cleaned, target_dir)
+    return os.path.normpath(cleaned).replace("\\", "/")
+
+
+def _has_git_ancestor(target_dir: str) -> bool:
+    curr = Path(target_dir).resolve()
+    for parent in (curr, *curr.parents):
+        if (parent / ".git").exists():
+            return True
+    return False
+
+
+def _unquote_git_path(path_entry: str) -> str:
+    trimmed = path_entry.strip()
+    if len(trimmed) >= 2 and trimmed[0] == '"' and trimmed[-1] == '"':
+        inner = trimmed[1:-1]
+        try:
+            return inner.encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8", errors="replace")
+        except Exception:
+            return inner.replace('\\"', '"').replace("\\\\", "\\")
+    return trimmed
+
+
+def _parse_porcelain_line(line: str) -> Optional[str]:
+    raw = line.rstrip("\r\n")
+    if len(raw) < 4 or raw[2] != " ":
+        return None
+    path_entry = raw[3:]
+    if " -> " in path_entry:
+        path_entry = path_entry.split(" -> ", 1)[1]
+    unquoted = _unquote_git_path(path_entry)
+    if not _is_code_ext(unquoted):
+        return None
+    return os.path.normpath(unquoted).replace("\\", "/")
+
+
+def _scan_all_code_files(target_dir: str) -> List[str]:
+    found: List[str] = []
+    for root, dirs, files in os.walk(target_dir):
+        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
+        for fname in files:
+            if _is_code_ext(fname):
+                rel = os.path.relpath(os.path.join(root, fname), target_dir)
+                found.append(rel.replace("\\", "/"))
+    return sorted(set(found))
+
+
+def _git_diff_fallback(target_dir: str) -> Set[str]:
+    found: Set[str] = set()
+    for flag in (["--cached"], []):
+        try:
+            proc = run_hidden(["git", "diff", "--name-only"] + flag, cwd=target_dir, timeout=5)
+            for item in proc.stdout.splitlines():
+                stripped = _unquote_git_path(item)
+                if stripped and _is_code_ext(stripped):
+                    found.add(os.path.normpath(stripped).replace("\\", "/"))
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return found
+
+
+def get_modified_files(target_dir: str, explicit_files: Optional[List[str]] = None) -> List[str]:
+    """Retrieves staged, unstaged, and untracked code files, or scans non-git directories."""
+    if explicit_files is not None:
+        normalized = {_normalize_rel_path(p, target_dir) for p in explicit_files if p and p.strip()}
+        return sorted(normalized)
+
+    if not _has_git_ancestor(target_dir):
+        return _scan_all_code_files(target_dir)
+
     try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=target_dir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5
-        )
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split(maxsplit=1)
-            if len(parts) == 2:
-                path_entry = parts[1]
-                if " -> " in path_entry:
-                    path_entry = path_entry.split(" -> ")[1]
-                path_entry = path_entry.strip().strip('"')
-                ext = os.path.splitext(path_entry)[1].lower()
-                if ext in CODE_EXTENSIONS:
-                    files.add(os.path.normpath(path_entry).replace("\\", "/"))
-    except Exception:
-        pass
+        proc = run_hidden(["git", "status", "--porcelain", "-uall"], cwd=target_dir, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return _scan_all_code_files(target_dir)
+
+    if proc.returncode != 0:
+        return _scan_all_code_files(target_dir)
+
+    files: Set[str] = set()
+    for line in proc.stdout.splitlines():
+        parsed = _parse_porcelain_line(line)
+        if parsed:
+            files.add(parsed)
 
     if not files:
-        # Fallback to git diff --cached or git diff
-        for flag in [["--cached"], []]:
-            try:
-                proc2 = subprocess.run(
-                    ["git", "diff", "--name-only"] + flag,
-                    cwd=target_dir,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5
-                )
-                for f in proc2.stdout.splitlines():
-                    if f.strip() and os.path.splitext(f.strip())[1].lower() in CODE_EXTENSIONS:
-                        files.add(os.path.normpath(f.strip()).replace("\\", "/"))
-            except Exception:
-                pass
+        files = _git_diff_fallback(target_dir)
+    return sorted(files)
 
-    return sorted(list(files))
+
+class _StubAllowVisitor(ast.NodeVisitor):
+    """Collects line numbers of legitimate Exception, Protocol, and @abstractmethod stubs."""
+
+    def __init__(self):
+        self.allowed_lines: Set[int] = set()
+        self._in_protocol = 0
+
+    def _resolve_name(self, node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return ""
+
+    def _is_exception_base(self, base_name: str) -> bool:
+        return base_name in {"Exception", "BaseException"} or base_name.endswith(("Error", "Exception", "Warning"))
+
+    def _is_protocol_class(self, node: ast.ClassDef) -> bool:
+        return any(self._resolve_name(b) == "Protocol" for b in node.bases)
+
+    def _is_abstractmethod(self, node) -> bool:
+        return any(self._resolve_name(d) == "abstractmethod" for d in node.decorator_list)
+
+    def _collect_direct_stubs(self, body: List[ast.stmt]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.Pass):
+                self.allowed_lines.add(stmt.lineno)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+                self.allowed_lines.add(stmt.lineno)
+
+    def visit_ClassDef(self, node: ast.ClassDef):
+        is_proto = self._is_protocol_class(node)
+        is_exc = any(self._is_exception_base(self._resolve_name(b)) for b in node.bases)
+        if is_exc or is_proto:
+            self._collect_direct_stubs(node.body)
+        if is_proto:
+            self._in_protocol += 1
+            self.generic_visit(node)
+            self._in_protocol -= 1
+            return
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        if self._in_protocol > 0 or self._is_abstractmethod(node):
+            self._collect_direct_stubs(node.body)
+        self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+        if self._in_protocol > 0 or self._is_abstractmethod(node):
+            self._collect_direct_stubs(node.body)
+        self.generic_visit(node)
+
+
+def _allowed_stub_lines(content: str, ext: str) -> Set[int]:
+    if ext != ".py":
+        return set()
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return set()
+    visitor = _StubAllowVisitor()
+    visitor.visit(tree)
+    return visitor.allowed_lines
+
+
+def _is_allowed_stub_match(desc: str, line_no: int, allowed_lines: Set[int]) -> bool:
+    return desc in _STUB_PATTERN_DESCS and line_no in allowed_lines
+
+
+def _scan_file_placeholders(rel_path: str, content: str, allowed_lines: Set[int]) -> List[str]:
+    violations: List[str] = []
+    for pattern, desc in FORBIDDEN_PATTERNS:
+        for match in pattern.finditer(content):
+            line_no = content[:match.start()].count("\n") + 1
+            if _is_allowed_stub_match(desc, line_no, allowed_lines):
+                continue
+            violations.append(f"{rel_path}:{line_no} - {desc} ('{match.group(0).strip()}')")
+            break
+    return violations
 
 
 def check_placeholders(target_dir: str, files: List[str]) -> List[str]:
     """Scans code files for banned placeholders."""
-    violations = []
+    violations: List[str] = []
     for rel_path in files:
         full_path = os.path.join(target_dir, rel_path)
         ext = os.path.splitext(rel_path)[1].lower()
-        if ext not in CODE_EXTENSIONS or not os.path.isfile(full_path):
+        if not _is_code_ext(rel_path) or not os.path.isfile(full_path):
             continue
-        if os.path.basename(rel_path) == "gatekeeper.py":
+        if os.path.basename(rel_path) == "gatekeeper.py" or _is_test_path(rel_path):
             continue
-        # Test files are scanned separately for tautologies/empty bodies
-        if any(p.search(rel_path) for p in TEST_PATTERNS):
-            continue
-
         try:
             with open(full_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
-        except Exception:
+        except OSError:
             continue
-
-        for pattern, desc in FORBIDDEN_PATTERNS:
-            match = pattern.search(content)
-            if match:
-                line_no = content[:match.start()].count("\n") + 1
-                violations.append(f"{rel_path}:{line_no} - {desc} ('{match.group(0).strip()}')")
+        allowed_lines = _allowed_stub_lines(content, ext)
+        violations.extend(_scan_file_placeholders(rel_path, content, allowed_lines))
     return violations
 
 
-APEX_TOOL_SCRIPTS = {
-    "gatekeeper.py", "dep_guard.py", "self_heal.py", "blast_analyzer.py",
-    "apex_cli.py", "condense.py", "studio.py", "vibe_synthesizer.py",
-    "invariant_store.py"
-}
+def _scan_single_file_sast(full_path: str, rel_path: str, ext: str) -> List[str]:
+    violations: List[str] = []
+    try:
+        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except OSError:
+        return violations
+
+    for pattern, code, desc in SECRET_PATTERNS:
+        match = pattern.search(content)
+        if match:
+            line_no = content[:match.start()].count("\n") + 1
+            violations.append(f"{rel_path}:{line_no} [{code}] - {desc}")
+
+    if ext != ".py":
+        return violations
+
+    try:
+        tree = ast.parse(content, filename=full_path)
+    except SyntaxError as e:
+        violations.append(f"{rel_path}:{e.lineno} [SYN001] - Python syntax error: {e.msg}")
+        return violations
+
+    for visitor in (SecuritySASTVisitor(rel_path), ComplexityVisitor(rel_path)):
+        visitor.visit(tree)
+        for line_no, code, msg in visitor.violations:
+            violations.append(f"{rel_path}:{line_no} [{code}] - {msg}")
+    return violations
+
+
+def _is_apex_tool_script(rel_path: str) -> bool:
+    return os.path.basename(rel_path) in APEX_TOOL_SCRIPTS
 
 
 def check_sast_and_complexity(target_dir: str, files: List[str]) -> List[str]:
     """Runs AST-based SAST security and complexity visitors."""
-    violations = []
+    violations: List[str] = []
     for rel_path in files:
         full_path = os.path.join(target_dir, rel_path)
         ext = os.path.splitext(rel_path)[1].lower()
         if not os.path.isfile(full_path):
             continue
-        if os.path.basename(rel_path) in APEX_TOOL_SCRIPTS:
+        if _is_apex_tool_script(rel_path) or _is_test_path(rel_path):
             continue
-        if any(p.search(rel_path) for p in TEST_PATTERNS):
-            continue
+        violations.extend(_scan_single_file_sast(full_path, rel_path, ext))
+    return violations
 
-        try:
-            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-        except Exception:
-            continue
 
-        # Secret scanning across all file formats
-        for pattern, code, desc in SECRET_PATTERNS:
-            match = pattern.search(content)
-            if match:
-                line_no = content[:match.start()].count("\n") + 1
-                violations.append(f"{rel_path}:{line_no} [{code}] - {desc}")
+def _check_tautological_assert(rel_path: str, sub: ast.Assert) -> Optional[str]:
+    if isinstance(sub.test, ast.Constant) and bool(sub.test.value) is True:
+        return f"{rel_path}:{sub.lineno} [TST003] - Tautological assertion 'assert {sub.test.value}' detected"
+    if isinstance(sub.test, ast.Compare):
+        left = sub.test.left
+        comps = sub.test.comparators
+        if isinstance(left, ast.Constant) and len(comps) == 1 and isinstance(comps[0], ast.Constant):
+            if left.value == comps[0].value:
+                return f"{rel_path}:{sub.lineno} [TST004] - Tautological constant comparison 'assert {left.value} == {comps[0].value}' detected"
+    return None
 
-        # Python-specific AST scanning
-        if ext == ".py":
-            try:
-                tree = ast.parse(content, filename=full_path)
-            except SyntaxError as e:
-                violations.append(f"{rel_path}:{e.lineno} [SYN001] - Python syntax error: {e.msg}")
-                continue
 
-            sec_visitor = SecuritySASTVisitor(rel_path)
-            sec_visitor.visit(tree)
-            for line_no, code, msg in sec_visitor.violations:
-                violations.append(f"{rel_path}:{line_no} [{code}] - {msg}")
+def _check_test_function(rel_path: str, node) -> List[str]:
+    violations: List[str] = []
+    if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+        violations.append(f"{rel_path}:{node.lineno} [TST001] - Vacuous test function '{node.name}' contains only 'pass'")
+    elif len(node.body) == 1 and isinstance(node.body[0], ast.Expr):
+        val = node.body[0].value
+        if isinstance(val, ast.Constant) and val.value is Ellipsis:
+            violations.append(f"{rel_path}:{node.lineno} [TST002] - Vacuous test function '{node.name}' contains only '...'")
 
-            cmp_visitor = ComplexityVisitor(rel_path)
-            cmp_visitor.visit(tree)
-            for line_no, code, msg in cmp_visitor.violations:
-                violations.append(f"{rel_path}:{line_no} [{code}] - {msg}")
-
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Assert):
+            msg = _check_tautological_assert(rel_path, sub)
+            if msg:
+                violations.append(msg)
     return violations
 
 
 def check_test_authenticity(target_dir: str, files: List[str]) -> List[str]:
     """Verifies that test files are substantive and free of tautologies or empty bodies."""
-    violations = []
-    test_files = [f for f in files if any(p.search(f) for p in TEST_PATTERNS)]
-
-    for rel_path in test_files:
-        full_path = os.path.join(target_dir, rel_path)
-        ext = os.path.splitext(rel_path)[1].lower()
-        if ext != ".py" or not os.path.isfile(full_path):
+    violations: List[str] = []
+    for rel_path in files:
+        if not _is_test_path(rel_path) or os.path.splitext(rel_path)[1].lower() != ".py":
             continue
-
+        full_path = os.path.join(target_dir, rel_path)
+        if not os.path.isfile(full_path):
+            continue
         try:
             with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            tree = ast.parse(content, filename=full_path)
+                tree = ast.parse(f.read(), filename=full_path)
         except Exception:
             continue
 
-        # Scan for empty test bodies or tautological asserts
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name.startswith("test_"):
-                    # 1. Empty test body check
-                    if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
-                        violations.append(f"{rel_path}:{node.lineno} [TST001] - Vacuous test function '{node.name}' contains only 'pass'")
-                    elif len(node.body) == 1 and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant) and node.body[0].value.value is Ellipsis:
-                        violations.append(f"{rel_path}:{node.lineno} [TST002] - Vacuous test function '{node.name}' contains only '...'")
-
-                    # 2. Tautological assert check
-                    for sub in ast.walk(node):
-                        if isinstance(sub, ast.Assert):
-                            # assert True, assert 1, assert "a" == "a"
-                            if isinstance(sub.test, ast.Constant) and bool(sub.test.value) is True:
-                                violations.append(f"{rel_path}:{sub.lineno} [TST003] - Tautological assertion 'assert {sub.test.value}' detected")
-                            elif isinstance(sub.test, ast.Compare):
-                                if isinstance(sub.test.left, ast.Constant) and len(sub.test.comparators) == 1 and isinstance(sub.test.comparators[0], ast.Constant):
-                                    if sub.test.left.value == sub.test.comparators[0].value:
-                                        violations.append(f"{rel_path}:{sub.lineno} [TST004] - Tautological constant comparison 'assert {sub.test.left.value} == {sub.test.comparators[0].value}' detected")
-
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                violations.extend(_check_test_function(rel_path, node))
     return violations
 
 
@@ -347,158 +484,85 @@ class InvariantASTVisitor(ast.NodeVisitor):
         """Extracts literal value from AST Constant or simple unary expressions."""
         if isinstance(node, ast.Constant):
             return True, node.value
-        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
             return True, -node.operand.value
         return False, None
 
+    def _check_type(self, name: str, val: Any, expected_type: str, lineno: int) -> None:
+        type_validators = {
+            "string": lambda v: isinstance(v, str),
+            "str": lambda v: isinstance(v, str),
+            "int": lambda v: isinstance(v, int) and not isinstance(v, bool),
+            "float": lambda v: isinstance(v, (float, int)) and not isinstance(v, bool),
+            "bool": lambda v: isinstance(v, bool),
+        }
+        validator = type_validators.get(expected_type)
+        if validator is not None and not validator(val):
+            self.violations.append((lineno, "INV003", f"Type mismatch on '{name}': expected {expected_type}, got {type(val).__name__}"))
+
+    def _check_bounds(self, name: str, val: Any, bounds: Dict[str, Any], lineno: int) -> None:
+        if "min" in bounds:
+            try:
+                if val < bounds["min"]:
+                    self.violations.append((lineno, "INV004", f"Boundary violation on '{name}': {val!r} is below min bound {bounds['min']}"))
+            except TypeError:
+                pass
+        if "max" in bounds:
+            try:
+                if val > bounds["max"]:
+                    self.violations.append((lineno, "INV004", f"Boundary violation on '{name}': {val!r} exceeds max bound {bounds['max']}"))
+            except TypeError:
+                pass
+        choices = bounds.get("choices")
+        if choices is not None and val not in choices:
+            self.violations.append((lineno, "INV004", f"Boundary violation on '{name}': {val!r} not in allowed choices {choices}"))
+
+    def _values_match(self, val: Any, expected_val: Any) -> bool:
+        if val != expected_val:
+            return False
+        if type(val) is type(expected_val):
+            return True
+        return isinstance(expected_val, float) and isinstance(val, int) and not isinstance(val, bool)
+
+    def _check_symbol_assignment(self, name: str, value_node: ast.AST, lineno: int, label: str) -> None:
+        inv = self.invariants.get(name)
+        if inv is None:
+            return
+        is_literal, val = self._extract_constant_value(value_node)
+        if not is_literal:
+            return
+        expected_val = inv["value"]
+        if not self._values_match(val, expected_val):
+            self.violations.append((lineno, "INV001", f"{label} '{name}': assigned {val!r}, must be {expected_val!r}"))
+        expected_type = inv.get("type")
+        if expected_type:
+            self._check_type(name, val, expected_type, lineno)
+        bounds = inv.get("bounds")
+        if bounds:
+            self._check_bounds(name, val, bounds, lineno)
+
     def visit_Assign(self, node: ast.Assign):
         for target in node.targets:
-            if isinstance(target, ast.Name) and target.id in self.invariants:
-                inv = self.invariants[target.id]
-                expected_val = inv["value"]
-                is_literal, val = self._extract_constant_value(node.value)
-                if is_literal:
-                    if val != expected_val:
-                        self.violations.append((
-                            node.lineno,
-                            "INV001",
-                            f"Illegal mutation of immutable symbol '{target.id}': assigned {val!r}, must be {expected_val!r}"
-                        ))
-                    expected_type = inv.get("type")
-                    if expected_type:
-                        val_type_name = type(val).__name__
-                        if expected_type in ("string", "str") and val_type_name != "str":
-                            self.violations.append((
-                                node.lineno,
-                                "INV003",
-                                f"Type mismatch on '{target.id}': expected {expected_type}, got {val_type_name}"
-                            ))
-                        elif expected_type == "int" and (val_type_name != "int" or isinstance(val, bool)):
-                            self.violations.append((
-                                node.lineno,
-                                "INV003",
-                                f"Type mismatch on '{target.id}': expected {expected_type}, got {val_type_name}"
-                            ))
-                        elif expected_type == "float" and not isinstance(val, (float, int)):
-                            self.violations.append((
-                                node.lineno,
-                                "INV003",
-                                f"Type mismatch on '{target.id}': expected {expected_type}, got {val_type_name}"
-                            ))
-                    b = inv.get("bounds")
-                    if b:
-                        if "min" in b:
-                            try:
-                                if val < b["min"]:
-                                    self.violations.append((
-                                        node.lineno,
-                                        "INV004",
-                                        f"Boundary violation on '{target.id}': {val!r} is below min bound {b['min']}"
-                                    ))
-                            except TypeError:
-                                pass
-                        if "max" in b:
-                            try:
-                                if val > b["max"]:
-                                    self.violations.append((
-                                        node.lineno,
-                                        "INV004",
-                                        f"Boundary violation on '{target.id}': {val!r} exceeds max bound {b['max']}"
-                                    ))
-                            except TypeError:
-                                pass
-                        if "choices" in b and val not in b["choices"]:
-                            self.violations.append((
-                                node.lineno,
-                                "INV004",
-                                f"Boundary violation on '{target.id}': {val!r} not in allowed choices {b['choices']}"
-                            ))
+            if isinstance(target, ast.Name):
+                self._check_symbol_assignment(target.id, node.value, node.lineno, "Illegal mutation of immutable symbol")
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign):
-        if isinstance(node.target, ast.Name) and node.target.id in self.invariants:
-            inv = self.invariants[node.target.id]
-            expected_val = inv["value"]
-            if node.value is not None:
-                is_literal, val = self._extract_constant_value(node.value)
-                if is_literal:
-                    if val != expected_val:
-                        self.violations.append((
-                            node.lineno,
-                            "INV001",
-                            f"Illegal annotated mutation of immutable symbol '{node.target.id}': assigned {val!r}, must be {expected_val!r}"
-                        ))
-                    expected_type = inv.get("type")
-                    if expected_type:
-                        val_type_name = type(val).__name__
-                        if expected_type in ("string", "str") and val_type_name != "str":
-                            self.violations.append((
-                                node.lineno,
-                                "INV003",
-                                f"Type mismatch on '{node.target.id}': expected {expected_type}, got {val_type_name}"
-                            ))
-                        elif expected_type == "int" and (val_type_name != "int" or isinstance(val, bool)):
-                            self.violations.append((
-                                node.lineno,
-                                "INV003",
-                                f"Type mismatch on '{node.target.id}': expected {expected_type}, got {val_type_name}"
-                            ))
-                        elif expected_type == "float" and not isinstance(val, (float, int)):
-                            self.violations.append((
-                                node.lineno,
-                                "INV003",
-                                f"Type mismatch on '{node.target.id}': expected {expected_type}, got {val_type_name}"
-                            ))
-                    b = inv.get("bounds")
-                    if b:
-                        if "min" in b:
-                            try:
-                                if val < b["min"]:
-                                    self.violations.append((
-                                        node.lineno,
-                                        "INV004",
-                                        f"Boundary violation on '{node.target.id}': {val!r} is below min bound {b['min']}"
-                                    ))
-                            except TypeError:
-                                pass
-                        if "max" in b:
-                            try:
-                                if val > b["max"]:
-                                    self.violations.append((
-                                        node.lineno,
-                                        "INV004",
-                                        f"Boundary violation on '{node.target.id}': {val!r} exceeds max bound {b['max']}"
-                                    ))
-                            except TypeError:
-                                pass
-                        if "choices" in b and val not in b["choices"]:
-                            self.violations.append((
-                                node.lineno,
-                                "INV004",
-                                f"Boundary violation on '{node.target.id}': {val!r} not in allowed choices {b['choices']}"
-                            ))
+        if isinstance(node.target, ast.Name) and node.value is not None:
+            self._check_symbol_assignment(node.target.id, node.value, node.lineno, "Illegal annotated mutation of immutable symbol")
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign):
-        if isinstance(node.target, ast.Name) and node.target.id in self.invariants:
-            self.violations.append((
-                node.lineno,
-                "INV001",
-                f"Illegal augmented mutation of immutable symbol '{node.target.id}'"
-            ))
+        if isinstance(node.target, ast.Name) and self.invariants.get(node.target.id) is not None:
+            self.violations.append((node.lineno, "INV001", f"Illegal augmented mutation of immutable symbol '{node.target.id}'"))
         self.generic_visit(node)
 
 
-def check_invariants(target_dir: str = ".") -> Tuple[bool, List[str]]:
-    """Validates codebase against .context/invariants.json (rules INV001–INV006)."""
-    violations: List[str] = []
+def _load_immutable_invariants(target_dir: str) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     context_dir = os.path.join(target_dir, ".context")
     store_file = os.path.join(context_dir, "invariants.json")
-
     if not os.path.isfile(store_file):
-        return True, []
-
-    # 1. Verify tamper checksum (INV005)
+        return {}, []
     try:
         scripts_dir = os.path.dirname(os.path.abspath(__file__))
         if scripts_dir not in sys.path:
@@ -507,61 +571,82 @@ def check_invariants(target_dir: str = ".") -> Tuple[bool, List[str]]:
         store = InvariantStore(context_dir)
         valid, msg = store.verify_integrity()
         if not valid:
-            violations.append(f".context/invariants.json [INV005] - TamperChecksumViolation: {msg}")
-            return False, violations
-        regs = store.get_invariants()
+            return None, [f".context/invariants.json [INV005] - TamperChecksumViolation: {msg}"]
+        return store.get_invariants().get("immutable", {}), []
     except Exception as e:
-        violations.append(f".context/invariants.json [INV005] - Failed to load invariant store: {e}")
-        return False, violations
+        return None, [f".context/invariants.json [INV005] - Failed to load invariant store: {e}"]
 
-    immutable_invariants = regs.get("immutable", {})
+
+def _collect_invariant_py_files(target_dir: str, explicit_files: Optional[List[str]]) -> List[str]:
+    modified_files = get_modified_files(target_dir, explicit_files=explicit_files)
+    py_files = [f for f in modified_files if f.endswith(".py") and not _is_test_path(f)]
+    if py_files:
+        return py_files
+    skip_dirs = IGNORED_DIRS | {"tests"}
+    scanned: List[str] = []
+    for root, dirs, files in os.walk(target_dir):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fname in files:
+            if fname.endswith(".py"):
+                scanned.append(os.path.relpath(os.path.join(root, fname), target_dir).replace("\\", "/"))
+    return scanned
+
+
+def _record_observed_assign(
+    node: ast.Assign,
+    rel_path: str,
+    immutable_invariants: Dict[str, Any],
+    visitor: InvariantASTVisitor,
+    observed: Dict[str, List[Tuple[str, int, Any]]],
+) -> None:
+    for target in node.targets:
+        if isinstance(target, ast.Name) and immutable_invariants.get(target.id) is not None:
+            is_lit, val = visitor._extract_constant_value(node.value)
+            if is_lit:
+                observed.setdefault(target.id, []).append((rel_path, node.lineno, val))
+
+
+def _inspect_invariant_file(
+    target_dir: str,
+    rel_path: str,
+    immutable_invariants: Dict[str, Any],
+    observed: Dict[str, List[Tuple[str, int, Any]]],
+) -> List[str]:
+    full_path = os.path.join(target_dir, rel_path)
+    if not os.path.isfile(full_path):
+        return []
+    try:
+        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+            tree = ast.parse(f.read(), filename=full_path)
+    except SyntaxError as e:
+        return [f"{rel_path}:{e.lineno} [SYN001] - Python syntax error during invariant check: {e.msg}"]
+    except OSError as e:
+        return [f"{rel_path}:1 [IO001] - Failed to read file during invariant check: {e}"]
+
+    visitor = InvariantASTVisitor(rel_path, immutable_invariants)
+    visitor.visit(tree)
+    violations = [f"{rel_path}:{ln} [{code}] - {msg}" for ln, code, msg in visitor.violations]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            _record_observed_assign(node, rel_path, immutable_invariants, visitor, observed)
+    return violations
+
+
+def check_invariants(target_dir: str = ".", explicit_files: Optional[List[str]] = None) -> Tuple[bool, List[str]]:
+    """Validates codebase against .context/invariants.json (rules INV001-INV006)."""
+    immutable_invariants, load_errors = _load_immutable_invariants(target_dir)
+    if immutable_invariants is None:
+        return False, load_errors
     if not immutable_invariants:
         return True, []
 
-    # 2. Inspect code files
-    modified_files = get_modified_files(target_dir)
-    py_files: List[str] = []
-    if modified_files:
-        py_files = [f for f in modified_files if f.endswith(".py") and not any(p.search(f) for p in TEST_PATTERNS)]
-    if not py_files:
-        for root, dirs, files in os.walk(target_dir):
-            if any(p in root for p in [".git", ".context", "__pycache__", "venv", ".venv", "tests"]):
-                continue
-            for f in files:
-                if f.endswith(".py"):
-                    rel = os.path.relpath(os.path.join(root, f), target_dir).replace("\\", "/")
-                    py_files.append(rel)
+    violations: List[str] = []
+    observed: Dict[str, List[Tuple[str, int, Any]]] = {}
+    for rel_path in _collect_invariant_py_files(target_dir, explicit_files):
+        violations.extend(_inspect_invariant_file(target_dir, rel_path, immutable_invariants, observed))
 
-    observed_symbol_values: Dict[str, List[Tuple[str, int, Any]]] = {}
-
-    for rel_path in py_files:
-        full_path = os.path.join(target_dir, rel_path)
-        if not os.path.isfile(full_path):
-            continue
-        try:
-            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            tree = ast.parse(content, filename=full_path)
-        except Exception:
-            continue
-
-        visitor = InvariantASTVisitor(rel_path, immutable_invariants)
-        visitor.visit(tree)
-        for lineno, code, message in visitor.violations:
-            violations.append(f"{rel_path}:{lineno} [{code}] - {message}")
-
-        # Track cross-module definitions for INV006
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id in immutable_invariants:
-                        is_lit, val = visitor._extract_constant_value(node.value)
-                        if is_lit:
-                            if target.id not in observed_symbol_values:
-                                observed_symbol_values[target.id] = []
-                            observed_symbol_values[target.id].append((rel_path, node.lineno, val))
-
-    for sym, occurrences in observed_symbol_values.items():
+    for sym, occurrences in observed.items():
         expected_val = immutable_invariants[sym]["value"]
         for rel_path, lineno, val in occurrences:
             if val != expected_val:
@@ -569,46 +654,49 @@ def check_invariants(target_dir: str = ".") -> Tuple[bool, List[str]]:
                     f"{rel_path}:{lineno} [INV006] - DivergentStateViolation: Code defines '{sym} = {val!r}', "
                     f"diverging from bound invariant value {expected_val!r}"
                 )
-
     return (len(violations) == 0), violations
 
 
 def check_active_state(target_dir: str) -> List[str]:
-    """Verifies .context/active_state.md exists and is within byte limits."""
-    violations = []
+    """Verifies .context/active_state.md exists and is within byte limits (read-only)."""
     state_file = os.path.join(target_dir, ".context", "active_state.md")
     if not os.path.isfile(state_file):
-        init_script = os.path.join(os.path.dirname(__file__), "condense.py")
-        if os.path.isfile(init_script):
-            try:
-                subprocess.run([sys.executable, init_script, "init", "--dir", target_dir], capture_output=True, timeout=5)
-            except Exception:
-                violations.append("Unable to auto-init .context directory.")
-        if not os.path.isfile(state_file):
-            violations.append("Missing .context/active_state.md. Run 'python scripts/condense.py init'")
-            return violations
-
+        return ["Active state file missing: run 'apex init'"]
     size = os.path.getsize(state_file)
     if size > 2500:
-        violations.append(f".context/active_state.md exceeds 2,500 byte limit ({size} bytes). Run condense.py update.")
-    return violations
+        return [f".context/active_state.md exceeds 2,500 byte limit ({size} bytes). Run condense.py update."]
+    return []
 
 
 def check_tests_present(files: List[str]) -> List[str]:
     """Verifies application code changes are accompanied by test files."""
-    code_files = [f for f in files if os.path.splitext(f)[1].lower() in CODE_EXTENSIONS]
+    code_files = [f for f in files if _is_code_ext(f)]
     if not code_files:
         return []
-
-    # Check if modified files are all docs/configs
-    non_test_code = [f for f in code_files if not any(p.search(f) for p in TEST_PATTERNS)]
+    non_test_code = [f for f in code_files if not _is_test_path(f)]
     if not non_test_code:
         return []
-
-    has_test = any(any(p.search(f) for p in TEST_PATTERNS) for f in code_files)
-    if not has_test:
+    if not any(_is_test_path(f) for f in code_files):
         return ["Application code was modified without corresponding test files (Gate 2: Contract-First TDD violation)."]
     return []
+
+
+def _lint_single_ste_file(target_dir: str, rel_path: str, ste_engine) -> List[str]:
+    if "history.log" in rel_path or "active_state.md" in rel_path:
+        return []
+    full_path = os.path.join(target_dir, rel_path)
+    if not os.path.isfile(full_path):
+        return []
+    try:
+        with open(full_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        return [f"{rel_path}:{v.line}: [{v.rule_code}] {v.message}" for v in ste_engine.lint_ste(content)]
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
+def _is_ste_doc(rel_path: str) -> bool:
+    return Path(rel_path).suffix.lower() in {".md", ".spec", ".txt"}
 
 
 def check_ste_specifications(target_dir: str, files: List[str]) -> List[str]:
@@ -622,23 +710,10 @@ def check_ste_specifications(target_dir: str, files: List[str]) -> List[str]:
         except ImportError:
             return []
 
-    violations = []
-    doc_extensions = {".md", ".spec", ".txt"}
+    violations: List[str] = []
     for rel_path in files:
-        if Path(rel_path).suffix.lower() in doc_extensions:
-            # Skip history or active state logs
-            if "history.log" in rel_path or "active_state.md" in rel_path:
-                continue
-            full_path = os.path.join(target_dir, rel_path)
-            if os.path.isfile(full_path):
-                try:
-                    with open(full_path, "r", encoding="utf-8") as f:
-                        content = f.read()
-                    ste_violations = ste_engine.lint_ste(content)
-                    for v in ste_violations:
-                        violations.append(f"{rel_path}:{v.line}: [{v.rule_code}] {v.message}")
-                except (OSError, UnicodeDecodeError):
-                    pass
+        if _is_ste_doc(rel_path):
+            violations.extend(_lint_single_ste_file(target_dir, rel_path, ste_engine))
     return violations
 
 
@@ -653,13 +728,15 @@ def install_pre_commit_hook(target_dir: str) -> bool:
     os.makedirs(hooks_dir, exist_ok=True)
     hook_file = os.path.join(hooks_dir, "pre-commit")
 
+    py_exec = shlex.quote(sys.executable)
+    gk_script = shlex.quote(os.path.abspath(__file__))
     hook_content = (
         "#!/bin/sh\n"
         "# ApexEngine Gatekeeper pre-commit hook\n"
-        "python scripts/gatekeeper.py --dir . --strict-tests\n"
+        f"{py_exec} {gk_script} --dir . --strict-tests\n"
     )
 
-    with open(hook_file, "w", encoding="utf-8") as f:
+    with open(hook_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(hook_content)
 
     try:
@@ -673,88 +750,103 @@ def install_pre_commit_hook(target_dir: str) -> bool:
     return True
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="ApexEngine Gatekeeper 3.0: Invariant & SAST Enforcer")
+    parser.add_argument("--dir", default=".", help="Target repository directory (default: current dir)")
+    parser.add_argument("--files", nargs="*", default=None, help="Explicit list of files to inspect")
+    parser.add_argument("--install-hook", action="store_true", help="Install as git pre-commit hook")
+    parser.add_argument("--strict-tests", dest="strict_tests", action="store_true", default=True, help="Treat missing test files as hard failures (default: True)")
+    parser.add_argument("--no-strict-tests", dest="strict_tests", action="store_false", help="Do not fail when companion tests are missing")
+    parser.add_argument("--allow-no-tests", action="store_true", help="Explicitly allow committing changes without companion tests")
+    parser.add_argument("--strict-sast", dest="strict_sast", action="store_true", default=True, help="Treat SAST security violations as hard failures")
+    parser.add_argument("--no-strict-sast", dest="strict_sast", action="store_false", help="Disable strict SAST security failure")
+    parser.add_argument("--strict-complexity", dest="strict_complexity", action="store_true", default=True, help="Treat complexity violations as hard failures")
+    parser.add_argument("--no-strict-complexity", dest="strict_complexity", action="store_false", help="Disable strict complexity failure")
+    parser.add_argument("--check-invariants", action="store_true", help="Run only invariant AST & integrity checks")
+    parser.add_argument("--check-ste", action="store_true", help="Lint specification and documentation files with 80%% ASD-STE100")
+    parser.add_argument("--json", action="store_true", help="Output violations in JSON format")
+    return parser
+
+
+def _is_cmp_violation(item: str) -> bool:
+    return "[CMP" in item
+
+
+def _filter_sast_complexity(violations: List[str], strict_sast: bool, strict_complexity: bool) -> List[str]:
+    filtered: List[str] = []
+    for item in violations:
+        is_cmp = _is_cmp_violation(item)
+        if is_cmp and not strict_complexity:
+            continue
+        if not is_cmp and not strict_sast:
+            continue
+        filtered.append(item)
+    return filtered
+
+
+def _run_all_gates(args: argparse.Namespace, target_dir: str) -> List[str]:
+    files = get_modified_files(target_dir, explicit_files=args.files)
+    violations: List[str] = []
+    violations.extend(check_active_state(target_dir))
+
+    _, inv_violations = check_invariants(target_dir, explicit_files=args.files)
+    violations.extend(inv_violations)
+
+    if files:
+        violations.extend(check_placeholders(target_dir, files))
+        if args.strict_sast or args.strict_complexity:
+            raw_sc = check_sast_and_complexity(target_dir, files)
+            violations.extend(_filter_sast_complexity(raw_sc, args.strict_sast, args.strict_complexity))
+        violations.extend(check_test_authenticity(target_dir, files))
+
+    if args.strict_tests and not args.allow_no_tests:
+        violations.extend(check_tests_present(files))
+    if args.check_ste and files:
+        violations.extend(check_ste_specifications(target_dir, files))
+    return violations
+
+
+def _report_result(violations: List[str], as_json: bool, passed_msg: str, failed_header: str) -> int:
+    if as_json:
+        print(json.dumps({"status": "failed" if violations else "passed", "violations": violations}, indent=2))
+        return 1 if violations else 0
+    if violations:
+        print(f"\n=== {failed_header} ===", file=sys.stderr)
+        for v in violations:
+            print(f"  ❌ {v}", file=sys.stderr)
+        print("\nFix all violations before proceeding. (ApexEngine Gate 2, 3 & Gate 4 Enforcement)\n", file=sys.stderr)
+        return 1
+    print(f"=== {passed_msg} ===")
+    return 0
+
+
 def main(argv=None) -> int:
     """CLI Entrypoint for gatekeeper."""
     if argv is None:
         argv = sys.argv[1:]
 
-    parser = argparse.ArgumentParser(description="ApexEngine Gatekeeper 3.0: Invariant & SAST Enforcer")
-    parser.add_argument("--dir", default=".", help="Target repository directory (default: current dir)")
-    parser.add_argument("--install-hook", action="store_true", help="Install as git pre-commit hook")
-    parser.add_argument("--strict-tests", action="store_true", default=True, help="Treat missing test files as hard failures (default: True)")
-    parser.add_argument("--allow-no-tests", action="store_true", help="Explicitly allow committing changes without companion tests")
-    parser.add_argument("--strict-sast", action="store_true", default=True, help="Treat SAST security violations as hard failures")
-    parser.add_argument("--strict-complexity", action="store_true", default=True, help="Treat complexity violations as hard failures")
-    parser.add_argument("--check-invariants", action="store_true", help="Run only invariant AST & integrity checks")
-    parser.add_argument("--check-ste", action="store_true", help="Lint specification and documentation files with 80%% ASD-STE100")
-    parser.add_argument("--json", action="store_true", help="Output violations in JSON format")
-
-    args = parser.parse_args(argv)
+    args = _build_parser().parse_args(argv)
     target_dir = os.path.abspath(args.dir)
 
     if args.install_hook:
         return 0 if install_pre_commit_hook(target_dir) else 1
 
     if args.check_invariants:
-        inv_ok, inv_violations = check_invariants(target_dir)
-        if args.json:
-            print(json.dumps({"status": "failed" if inv_violations else "passed", "violations": inv_violations}, indent=2))
-        else:
-            if inv_violations:
-                print("\n=== Gatekeeper Rejected: Invariant Violations Detected ===", file=sys.stderr)
-                for v in inv_violations:
-                    print(f"  ❌ {v}", file=sys.stderr)
-            else:
-                print("=== Gatekeeper Approved: Invariant Integrity Verified ===")
-        return 0 if inv_ok else 1
+        _, inv_violations = check_invariants(target_dir, explicit_files=args.files)
+        return _report_result(
+            inv_violations,
+            args.json,
+            "Gatekeeper Approved: Invariant Integrity Verified",
+            "Gatekeeper Rejected: Invariant Violations Detected",
+        )
 
-    files = get_modified_files(target_dir)
-    violations = []
-
-    # Check 1: State buffer limits
-    violations.extend(check_active_state(target_dir))
-
-    # Check 1b: Invariants and code consistency (INV001–INV006)
-    inv_ok, inv_violations = check_invariants(target_dir)
-    violations.extend(inv_violations)
-
-    # Check 2: Placeholders
-    if files:
-        violations.extend(check_placeholders(target_dir, files))
-
-    # Check 3: SAST & Complexity
-    if files:
-        sast_violations = check_sast_and_complexity(target_dir, files)
-        if args.strict_sast or args.strict_complexity:
-            violations.extend(sast_violations)
-
-    # Check 4: Test authenticity & tautologies
-    if files:
-        violations.extend(check_test_authenticity(target_dir, files))
-
-    # Check 5: Tests present (Contract TDD)
-    if not args.allow_no_tests:
-        test_violations = check_tests_present(files)
-        violations.extend(test_violations)
-
-    # Check 6: ASD-STE100 Specification Precision (when --check-ste is enabled)
-    if args.check_ste and files:
-        ste_violations = check_ste_specifications(target_dir, files)
-        violations.extend(ste_violations)
-
-    if args.json:
-        print(json.dumps({"status": "failed" if violations else "passed", "violations": violations}, indent=2))
-        return 1 if violations else 0
-
-    if violations:
-        print("\n=== Gatekeeper Rejected: Invariant Gate Violations Detected (ApexEngine 3.0) ===", file=sys.stderr)
-        for v in violations:
-            print(f"  ❌ {v}", file=sys.stderr)
-        print("\nFix all violations before proceeding. (ApexEngine Gate 2, 3 & Gate 4 Enforcement)\n", file=sys.stderr)
-        return 1
-
-    print("=== Gatekeeper Approved: All Invariant Gates Passed (ApexEngine 3.0) ===")
-    return 0
+    violations = _run_all_gates(args, target_dir)
+    return _report_result(
+        violations,
+        args.json,
+        "Gatekeeper Approved: All Invariant Gates Passed (ApexEngine 3.0)",
+        "Gatekeeper Rejected: Invariant Gate Violations Detected (ApexEngine 3.0)",
+    )
 
 
 if __name__ == "__main__":

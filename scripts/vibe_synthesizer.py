@@ -214,7 +214,7 @@ def main(argv=None) -> int:
                 "--dir", target_dir,
                 "--goal", spec["title"],
                 "--gate", "INSPECT",
-                "--gate-status", "PASSED",
+                "--gate-status", "PENDING",
                 "--invariants", invariants_str,
                 "--next", spec["test_plan"][0],
                 "--task", "Task 1: Contract authoring"

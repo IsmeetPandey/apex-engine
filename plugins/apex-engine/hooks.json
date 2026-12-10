@@ -1,0 +1,47 @@
+{
+  "apex-engine": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python hooks/dispatch.py session-start",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks/dispatch.py pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file|create_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/dispatch.py post-tool-use",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/dispatch.py post-tool-use",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python hooks/dispatch.py stop-gate",
+        "timeout": 15
+      }
+    ]
+  }
+}

@@ -13,86 +13,111 @@ import re
 import json
 import argparse
 import subprocess
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 MANIFESTATION_EXCEPTIONS = {
     "AttributeError", "TypeError", "KeyError", "IndexError",
     "NullPointerException", "ZeroDivisionError", "UnboundLocalError"
 }
 
+_WIN_PATH = r'(?:[a-zA-Z]:[\\/])?[a-zA-Z0-9_\-\./\\]+'
+
+
+def _parse_rust_or_go_error(error_text: str) -> Optional[Dict[str, Any]]:
+    """Parses Rust rustc/cargo and Go compiler errors."""
+    if "-->" in error_text and ".rs:" in error_text:
+        rs_loc = re.search(rf'-->\s*({_WIN_PATH}\.rs):(\d+):(\d+)', error_text)
+        rs_err = re.search(r'error(?:\[(E\d+)\])?:\s*([^\n]+)', error_text)
+        return {
+            "failing_file": rs_loc.group(1) if rs_loc else "unknown",
+            "line_number": int(rs_loc.group(2)) if rs_loc else 0,
+            "function": "",
+            "error_type": (rs_err.group(1) or "RustcError") if rs_err else "RuntimeError",
+            "error_message": rs_err.group(2).strip() if rs_err else "",
+        }
+    go_match = re.search(rf'({_WIN_PATH}\.go):(\d+):(?:\d+:)?\s*(.+)', error_text)
+    if go_match:
+        return {
+            "failing_file": go_match.group(1),
+            "line_number": int(go_match.group(2)),
+            "function": "",
+            "error_type": "GoCompilerError",
+            "error_message": go_match.group(3).strip(),
+        }
+    return None
+
+
+def _parse_compiler_error(error_text: str) -> Optional[Dict[str, Any]]:
+    """Parses Gatekeeper, TypeScript/JS, Rust, and Go error patterns."""
+    gk_match = re.search(rf'({_WIN_PATH}\.(?:py|ts|tsx|js|jsx|go|rs)):(\d+)\s*(?:\[([A-Z0-9_]+)\])?\s*-\s*([^\n]+)', error_text)
+    if gk_match:
+        return {
+            "failing_file": gk_match.group(1),
+            "line_number": int(gk_match.group(2)),
+            "function": "",
+            "error_type": gk_match.group(3) or "GatekeeperViolation",
+            "error_message": gk_match.group(4).strip(),
+        }
+
+    ts_pat = rf'({_WIN_PATH}\.(?:ts|tsx|js|jsx))(?:\((\d+),\d+\)|:(\d+):\d+)\s*(?:-\s*error\s*|:\s*error\s*)(TS\d+)?:?\s*([^\n]+)'
+    ts_match = re.search(ts_pat, error_text)
+    if ts_match:
+        return {
+            "failing_file": ts_match.group(1),
+            "line_number": int(ts_match.group(2) or ts_match.group(3)),
+            "function": "",
+            "error_type": ts_match.group(4) or "TypeScriptError",
+            "error_message": ts_match.group(5).strip(),
+        }
+    return _parse_rust_or_go_error(error_text)
+
+
+def _parse_runtime_or_test_error(error_text: str) -> Optional[Dict[str, Any]]:
+    """Parses Python traceback and Pytest failure output."""
+    if re.search(r'File\s+["\']([^"\']+)["\'],\s+line\s+(\d+)', error_text):
+        matches = list(re.finditer(r'File\s+["\']([^"\']+)["\'],\s+line\s+(\d+)(?:,\s+in\s+([^\n]+))?', error_text))
+        last = matches[-1]
+        err_match = re.search(r'([A-Za-z0-9_]+(?:Error|Exception|Failure)):\s*([^\n]+)', error_text)
+        return {
+            "failing_file": last.group(1),
+            "line_number": int(last.group(2)),
+            "function": last.group(3) or "",
+            "error_type": err_match.group(1) if err_match else "RuntimeError",
+            "error_message": err_match.group(2).strip() if err_match else "",
+        }
+
+    if "FAILURES" in error_text or "FAILED" in error_text:
+        fail_match = re.search(r'FAILED\s+((?:[a-zA-Z]:)?[^\s:]+)(?:::([^\s]+))?\s*-\s*([^\n]+)', error_text)
+        if fail_match:
+            return {
+                "failing_file": fail_match.group(1),
+                "line_number": 0,
+                "function": fail_match.group(2) or "",
+                "error_type": "TestFailure",
+                "error_message": fail_match.group(3).strip(),
+            }
+    return None
+
 
 def parse_error_log(error_text: str) -> Dict[str, Any]:
     """Extracts failing file, line, exception type, and message from error logs."""
-    failing_file = "unknown"
-    line_no = 0
-    function_name = ""
-    error_type = "RuntimeError"
-    error_msg = ""
-    is_manifestation = False
+    parsed = _parse_compiler_error(error_text) or _parse_runtime_or_test_error(error_text)
+    if parsed is None:
+        parsed = {
+            "failing_file": "unknown",
+            "line_number": 0,
+            "function": "",
+            "error_type": "RuntimeError",
+            "error_message": "",
+        }
 
-    # Check 0: Gatekeeper 3.0 violation: "file.py:14 [SEC001] - message" or "file.py:10 - desc"
-    gk_match = re.search(r'([a-zA-Z0-9_\-\./\\]+\.(?:py|ts|tsx|js|jsx|go|rs)):(\d+)\s*(?:\[([A-Z0-9_]+)\])?\s*-\s*([^\n]+)', error_text)
-    if gk_match:
-        failing_file = gk_match.group(1)
-        line_no = int(gk_match.group(2))
-        error_type = gk_match.group(3) or "GatekeeperViolation"
-        error_msg = gk_match.group(4).strip()
+    failing_file = parsed["failing_file"]
+    line_no = parsed["line_number"]
+    error_type = parsed["error_type"]
+    error_msg = parsed["error_message"]
+    is_manifestation = error_type in MANIFESTATION_EXCEPTIONS
 
-    # Check 1: TypeScript / JavaScript tsc error: "src/App.tsx(14,5): error TS2322: ..." or "src/App.tsx:14:5 - error TS2322: ..."
-    elif re.search(r'([a-zA-Z0-9_\-\./\\]+\.(?:ts|tsx|js|jsx))(?:\((\d+),\d+\)|:(\d+):\d+)\s*(?:-\s*error\s*|:\s*error\s*)(TS\d+)?:?\s*([^\n]+)', error_text):
-        ts_match = re.search(r'([a-zA-Z0-9_\-\./\\]+\.(?:ts|tsx|js|jsx))(?:\((\d+),\d+\)|:(\d+):\d+)\s*(?:-\s*error\s*|:\s*error\s*)(TS\d+)?:?\s*([^\n]+)', error_text)
-        if ts_match:
-            failing_file = ts_match.group(1)
-            line_no = int(ts_match.group(2) or ts_match.group(3))
-            error_type = ts_match.group(4) or "TypeScriptError"
-            error_msg = ts_match.group(5).strip()
-
-    # Check 2: Rust rustc/cargo error: "error[E0425]: ... --> src/main.rs:18:5"
-    elif "-->" in error_text and ".rs:" in error_text:
-        rs_loc_match = re.search(r'-->\s*([a-zA-Z0-9_\-\./\\]+\.rs):(\d+):(\d+)', error_text)
-        rs_err_match = re.search(r'error(?:\[(E\d+)\])?:\s*([^\n]+)', error_text)
-        if rs_loc_match:
-            failing_file = rs_loc_match.group(1)
-            line_no = int(rs_loc_match.group(2))
-        if rs_err_match:
-            error_type = rs_err_match.group(1) or "RustcError"
-            error_msg = rs_err_match.group(2).strip()
-
-    # Check 3: Go build/test error: "main.go:14:2: undefined: myFunction"
-    elif re.search(r'([a-zA-Z0-9_\-\./\\]+\.go):(\d+):(?:\d+:)?\s*(.+)', error_text):
-        go_match = re.search(r'([a-zA-Z0-9_\-\./\\]+\.go):(\d+):(?:\d+:)?\s*(.+)', error_text)
-        if go_match:
-            failing_file = go_match.group(1)
-            line_no = int(go_match.group(2))
-            error_type = "GoCompilerError"
-            error_msg = go_match.group(3).strip()
-
-    # Check 4: Python traceback "File '...', line X, in ..."
-    elif re.search(r'File\s+["\']([^"\']+)["\'],\s+line\s+(\d+)', error_text):
-        file_matches = list(re.finditer(r'File\s+["\']([^"\']+)["\'],\s+line\s+(\d+)(?:,\s+in\s+([^\n]+))?', error_text))
-        if file_matches:
-            last_match = file_matches[-1]
-            failing_file = last_match.group(1)
-            line_no = int(last_match.group(2))
-            function_name = last_match.group(3) or ""
-
-        err_match = re.search(r'([A-Za-z0-9_]+(?:Error|Exception|Failure)):\s*([^\n]+)', error_text)
-        if err_match:
-            error_type = err_match.group(1)
-            error_msg = err_match.group(2).strip()
-
-    # Check 5: Pytest FAILURES block
-    elif "FAILURES" in error_text or "FAILED" in error_text:
-        fail_match = re.search(r'FAILED\s+([^\s:]+)(?:::([^\s]+))?\s*-\s*([^\n]+)', error_text)
-        if fail_match:
-            failing_file = fail_match.group(1)
-            function_name = fail_match.group(2) or ""
-            error_type = "TestFailure"
-            error_msg = fail_match.group(3).strip()
-
-    # Determine Anti-Band-Aid classification
-    if error_type in MANIFESTATION_EXCEPTIONS:
-        is_manifestation = True
+    if is_manifestation:
         remediation = (
             f"ANTI-BAND-AID PROTOCOL: {error_type} at {failing_file}:{line_no} is a manifestation site. "
             "DO NOT slap a null guard (e.g., 'if obj is None: return' or 'obj?.x'). "
@@ -104,15 +129,83 @@ def parse_error_log(error_text: str) -> Dict[str, Any]:
             "Apply minimal targeted fix without altering unaffected contracts."
         )
 
-    return {
-        "failing_file": failing_file,
-        "line_number": line_no,
-        "function": function_name,
-        "error_type": error_type,
-        "error_message": error_msg,
-        "is_manifestation_site": is_manifestation,
-        "remediation": remediation
-    }
+    parsed["is_manifestation_site"] = is_manifestation
+    parsed["remediation"] = remediation
+    return parsed
+
+
+def _merge_diagnostic_invariants(existing: str, remediation: str) -> str:
+    """Preserves pinned invariants line-by-line and caps Diagnostic Invariants at 3 FIFO."""
+    inv_match = re.search(
+        r"## Pinned Invariants & Key Symbols\s*\n-\s*\*\*Invariants\*\*:\s*\n((?:[ \t]+-[^\n]*\n?)*)",
+        existing,
+    )
+    pinned: List[str] = []
+    diag: List[str] = []
+    seen_pinned: Dict[str, bool] = {}
+    seen_diag: Dict[str, bool] = {}
+
+    if inv_match and inv_match.group(1).strip():
+        for raw_ln in inv_match.group(1).splitlines():
+            clean_ln = re.sub(r"^\s*(?:-\s*)+", "", raw_ln).strip()
+            if not clean_ln:
+                continue
+            if clean_ln.startswith("Diagnostic Invariant:"):
+                if seen_diag.get(clean_ln) is None:
+                    seen_diag[clean_ln] = True
+                    diag.append(clean_ln)
+            elif seen_pinned.get(clean_ln) is None:
+                seen_pinned[clean_ln] = True
+                pinned.append(clean_ln)
+
+    new_diag = f"Diagnostic Invariant: {remediation}"
+    if seen_diag.get(new_diag) is not None:
+        diag = [d for d in diag if d != new_diag]
+    diag.append(new_diag)
+    diag = diag[-3:]
+    return "\n".join(pinned + diag)
+
+
+def _apply_diagnostic_to_context(target_dir: str, diagnostic: Dict[str, Any]) -> None:
+    """Applies diagnostic remediation into .context/active_state.md cleanly."""
+    condense_script = os.path.join(os.path.dirname(__file__), "condense.py")
+    if not os.path.isfile(condense_script):
+        return
+
+    state_file = os.path.join(target_dir, ".context", "active_state.md")
+    current_goal = "Resolve Diagnostic Failure"
+    current_invariants = f"Diagnostic Invariant: {diagnostic['remediation']}"
+    current_gate = "VERIFY"
+
+    if os.path.isfile(state_file):
+        try:
+            with open(state_file, "r", encoding="utf-8") as f:
+                existing = f.read()
+            g_match = re.search(r"\*\*Goal\*\*:\s*([^\n]+)", existing)
+            if g_match:
+                current_goal = g_match.group(1).strip()
+            current_invariants = _merge_diagnostic_invariants(existing, diagnostic["remediation"])
+            gate_match = re.search(r"\*\*Gate\*\*:\s*([^\n]+)", existing)
+            if gate_match:
+                current_gate = gate_match.group(1).strip()
+        except (OSError, UnicodeDecodeError):
+            current_invariants = f"Diagnostic Invariant: {diagnostic['remediation']}"
+
+    next_action = f"Fix {diagnostic['failing_file']}:{diagnostic['line_number']} ({diagnostic['error_type']})"
+    cmd = [
+        sys.executable,
+        condense_script,
+        "update",
+        "--dir", target_dir,
+        "--goal", current_goal,
+        "--gate", current_gate,
+        "--gate-status", "FAILED",
+        "--invariants", current_invariants,
+        "--next", next_action,
+        "--task", f"Debug {diagnostic['error_type']}",
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    print("Updated .context/active_state.md with diagnostic remediation (invariants preserved).")
 
 
 def main(argv=None) -> int:
@@ -149,47 +242,7 @@ def main(argv=None) -> int:
         print(f"  Action:  {diagnostic['remediation']}")
 
     if args.apply:
-        condense_script = os.path.join(os.path.dirname(__file__), "condense.py")
-        if os.path.isfile(condense_script):
-            state_file = os.path.join(target_dir, ".context", "active_state.md")
-            current_goal = "Resolve Diagnostic Failure"
-            current_invariants = f"Target: {diagnostic['failing_file']}; Issue: {diagnostic['error_type']}"
-            current_gate = "VERIFY"
-
-            # Non-destructive preservation of existing state
-            if os.path.isfile(state_file):
-                try:
-                    with open(state_file, "r", encoding="utf-8") as f:
-                        existing = f.read()
-                    g_match = re.search(r"\*\*Goal\*\*:\s*([^\n]+)", existing)
-                    if g_match:
-                        current_goal = g_match.group(1).strip()
-                    inv_match = re.search(r"## Pinned Invariants & Key Symbols\s*\n-\s*\*\*Invariants\*\*:\s*\n((?:\s*-\s*[^\n]+\n*)*)", existing)
-                    if inv_match and inv_match.group(1).strip():
-                        # Append diagnostic constraint without wiping original invariants
-                        old_invs = inv_match.group(1).strip().lstrip("- ")
-                        current_invariants = f"{old_invs}\n  - Diagnostic Invariant: {diagnostic['remediation']}"
-                    gate_match = re.search(r"\*\*Gate\*\*:\s*([^\n]+)", existing)
-                    if gate_match:
-                        current_gate = gate_match.group(1).strip()
-                except (OSError, UnicodeDecodeError):
-                    current_invariants = f"Target: {diagnostic['failing_file']}; Issue: {diagnostic['error_type']}"
-
-            next_action = f"Fix {diagnostic['failing_file']}:{diagnostic['line_number']} ({diagnostic['error_type']})"
-            cmd = [
-                sys.executable,
-                condense_script,
-                "update",
-                "--dir", target_dir,
-                "--goal", current_goal,
-                "--gate", current_gate,
-                "--gate-status", "FAILED",
-                "--invariants", current_invariants,
-                "--next", next_action,
-                "--task", f"Debug {diagnostic['error_type']}"
-            ]
-            subprocess.run(cmd, check=True, capture_output=True)
-            print("Updated .context/active_state.md with diagnostic remediation (invariants preserved).")
+        _apply_diagnostic_to_context(target_dir, diagnostic)
 
     return 0
 

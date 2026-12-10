@@ -23,8 +23,7 @@
 ### 🔒 Pinned Invariant Register
 | Symbol | Type | Value | Reg | Constraint |
 |:-------|:-----|:------|:----|:-----------|
-| `PORT` | int | `8080` | IMMUTABLE | `8000..9000` |
-| `STAGE` | state | `GATE_1_LOCK` | MONOTONIC | forward DAG |
+| `(none bound)` | - | - | - | Run `apex bind` to pin |
 
 ## Modified Files & Git Diffs
 - **Touched Files**:

@@ -143,22 +143,50 @@ def _resolve_dependency_edges(modules: List[Dict[str, Any]]) -> List[Dict[str, s
 
 def _load_invariants(target_path: Path) -> List[Dict[str, Any]]:
     """Loads cryptographic invariants from .context/invariants.json."""
-    invariants: List[Dict[str, Any]] = []
     inv_file = target_path / ".context" / "invariants.json"
-    if inv_file.is_file():
-        try:
-            with open(inv_file, "r", encoding="utf-8") as f:
-                inv_data = json.load(f)
-                for name, details in inv_data.get("invariants", {}).items():
-                    invariants.append({
-                        "name": name,
-                        "value": details.get("value"),
-                        "type": details.get("type"),
-                        "monotonic": details.get("monotonic", False),
-                        "desc": details.get("desc", ""),
-                    })
-        except (json.JSONDecodeError, OSError):
-            return []
+    if not inv_file.is_file():
+        return []
+    try:
+        with open(inv_file, "r", encoding="utf-8") as f:
+            inv_data = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return []
+
+    registers = inv_data.get("registers", {})
+    if isinstance(registers, dict) and (registers.get("immutable") or registers.get("monotonic")):
+        return _extract_register_invariants(registers)
+
+    return [
+        {
+            "name": name,
+            "value": details.get("value"),
+            "type": details.get("type"),
+            "monotonic": details.get("monotonic", False),
+            "desc": details.get("desc", ""),
+        }
+        for name, details in inv_data.get("invariants", {}).items()
+    ]
+
+
+def _extract_register_invariants(registers: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Extracts normalized immutable and monotonic entries from InvariantStore registers."""
+    invariants: List[Dict[str, Any]] = []
+    for name, details in sorted(registers.get("immutable", {}).items()):
+        invariants.append({
+            "name": name,
+            "value": details.get("value"),
+            "type": details.get("type"),
+            "monotonic": False,
+            "desc": details.get("description", details.get("desc", "")),
+        })
+    for name, details in sorted(registers.get("monotonic", {}).items()):
+        invariants.append({
+            "name": name,
+            "value": details.get("current_value", details.get("value")),
+            "type": details.get("type", "state"),
+            "monotonic": True,
+            "desc": details.get("description", details.get("desc", "")),
+        })
     return invariants
 
 

@@ -1,0 +1,9 @@
+{
+  "name": "apex-engine",
+  "version": "4.0.0",
+  "description": "Deterministic 4-gate engineering enforcement, SAST/dependency guardrails, and compaction-proof .context/ memory engine for Antigravity.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/IsmeetPandey/apex-engine.git"
+  }
+}
